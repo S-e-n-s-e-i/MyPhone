@@ -40,49 +40,59 @@ class AudioServerApp:
         self.start_button.config(state=tk.NORMAL)
         self.stop_button.config(state=tk.DISABLED)
 
+    def get_vb_cable_index(self, p):
+        """Scans system audio devices and returns the index for VB-Cable Input."""
+        for i in range(p.get_device_count()):
+            info = p.get_device_info_by_index(i)
+            
+            # We need "CABLE Input" AND it must be capable of receiving audio (maxOutputChannels > 0)
+            if "CABLE Input" in info["name"] and info["maxOutputChannels"] > 0:
+                api_info = p.get_host_api_info_by_index(info["hostApi"])
+                print(f"Auto-selected VB-Cable at Index: {i} (Using API: {api_info['name']})")
+                return i
+                
+        print("ERROR: VB-Cable not found. Ensure it is installed and enabled.")
+        return None
+
     def audio_server_loop(self):
-        # --- 1. Initialize PyAudio ---
         p = pyaudio.PyAudio()
+        
+        # 1. Automatically find the index
+        cable_index = self.get_vb_cable_index(p)
+        
+        if cable_index is None:
+            self.root.after(0, self.stop_server) # Stop the UI safely
+            p.terminate()
+            return
+
+        # 2. Use the dynamically found index
         stream = p.open(format=pyaudio.paInt16,
                         channels=1,
                         rate=44100,
-                        output=True) # Output=True means we are playing sound
+                        output=True,
+                        output_device_index=cable_index) 
 
-        # --- 2. Initialize TCP Socket ---
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        
-        # This line prevents the "Port already in use" error if you restart the app quickly
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) 
-        
-        # Bind to all network interfaces on port 5000
         server_socket.bind(('0.0.0.0', 5000)) 
-        server_socket.listen(1) # Listen for exactly 1 connection
+        server_socket.listen(1) 
 
         try:
-            # The thread pauses here until the phone connects!
             print("Server listening on port 5000...")
             conn, addr = server_socket.accept()
             print(f"Connection established with: {addr}")
 
-            # --- 3. The Continuous Receive Loop ---
             while self.is_running:
-                # Pull 2048 bytes from the network buffer
                 data = conn.recv(2048) 
-                
-                # If data is empty, the phone disconnected or the network dropped
                 if not data:
                     print("Client disconnected.")
                     break 
-                
-                # --- 4. Play the Audio ---
-                # Shove those raw bytes directly into the virtual speaker
                 stream.write(data)
 
         except Exception as e:
             print(f"Connection error: {e}")
             
         finally:
-            # --- 5. Clean up resources when stopped ---
             print("Cleaning up resources...")
             stream.stop_stream()
             stream.close()
@@ -90,8 +100,6 @@ class AudioServerApp:
             if 'conn' in locals():
                 conn.close()
             server_socket.close()
-            
-            # Reset UI state (safely using after() to talk back to the main thread)
             self.root.after(0, self.stop_server)
 
 if __name__ == "__main__":
