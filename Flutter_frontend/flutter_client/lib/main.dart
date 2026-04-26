@@ -1,9 +1,10 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:record/record.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'background_mic_task.dart'; // Import your new task handler
 
 void main() {
+  FlutterForegroundTask.initCommunicationPort(); // Initialize port for isolated communication
   runApp(const MicApp());
 }
 
@@ -12,9 +13,7 @@ class MicApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return const MaterialApp(
-      home: MicBroadcaster(),
-    );
+    return const MaterialApp(home: MicBroadcaster());
   }
 }
 
@@ -26,117 +25,112 @@ class MicBroadcaster extends StatefulWidget {
 }
 
 class _MicBroadcasterState extends State<MicBroadcaster> {
-  final AudioRecorder _audioRecorder = AudioRecorder();
-  Socket? _socket;
+  final TextEditingController _ipController = TextEditingController(text: "192.168.");
   bool _isStreaming = false;
-  
-  // 1. Add a controller to read what you type
-  final TextEditingController _ipController = TextEditingController(text: "192.168."); 
+
+  @override
+  void initState() {
+    super.initState();
+    _initForegroundTask();
+  }
+
+  void _initForegroundTask() {
+    FlutterForegroundTask.init(
+      androidNotificationOptions: AndroidNotificationOptions(
+        channelId: 'mic_service',
+        channelName: 'Microphone Streamer',
+        channelDescription: 'Keeps the mic running when screen is off.',
+        channelImportance: NotificationChannelImportance.LOW,
+        priority: NotificationPriority.LOW,
+        // Removed iconData to safely default to the app's standard icon
+      ),
+      iosNotificationOptions: const IOSNotificationOptions(),
+      foregroundTaskOptions: ForegroundTaskOptions(
+        // The new v6.x syntax replacing interval and isOnceEvent
+        eventAction: ForegroundTaskEventAction.repeat(5000), 
+        allowWakeLock: true, 
+        allowWifiLock: true, 
+      ),
+    );
+  }
 
   Future<void> _startStreaming() async {
-    var status = await Permission.microphone.request();
-    if (status != PermissionStatus.granted) {
-      debugPrint('Microphone permission denied');
-      return;
-    }
+    // Request notification and mic permissions
+    await Permission.notification.request();
+    var micStatus = await Permission.microphone.request();
+    
+    if (micStatus != PermissionStatus.granted) return;
 
-    try {
-      // 2. Use the text typed into the UI instead of a hardcoded string
-      final targetIp = _ipController.text.trim();
-      
-      _socket = await Socket.connect(targetIp, 5000);
-      debugPrint('Connected to PC Server at $targetIp');
+    final targetIp = _ipController.text.trim();
+    
+    // Pass the IP to the background isolate
+    await FlutterForegroundTask.saveData(key: 'ipAddress', value: targetIp);
 
-      setState(() {
-        _isStreaming = true;
-      });
-
-      final recordStream = await _audioRecorder.startStream(const RecordConfig(
-        encoder: AudioEncoder.pcm16bits,
-        sampleRate: 44100,
-        numChannels: 1,
-      ));
-
-      recordStream.listen(
-        (data) {
-          if (_socket != null) {
-            _socket!.add(data);
-          }
-        },
-        onDone: () => _stopStreaming(),
-        onError: (error) => debugPrint('Mic stream error: $error'),
+    // Launch the background service
+    if (await FlutterForegroundTask.isRunningService) {
+      await FlutterForegroundTask.restartService();
+    } else {
+      await FlutterForegroundTask.startService(
+        notificationTitle: 'Mic Broadcaster Active',
+        notificationText: 'Streaming audio to $targetIp',
+        callback: startCallback,
       );
-
-    } catch (e) {
-      debugPrint('Error connecting to socket: $e');
-      // Show a visual error if connection fails (e.g., wrong IP or blocked by firewall)
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Connection failed: Check IP and PC Firewall')),
-        );
-      }
-      _stopStreaming();
     }
+
+    setState(() => _isStreaming = true);
   }
 
   Future<void> _stopStreaming() async {
-    await _audioRecorder.stop();
-    _socket?.destroy();
-    _socket = null;
-    
-    if (mounted) {
-      setState(() {
-        _isStreaming = false;
-      });
-    }
+    // Kill the background service entirely
+    await FlutterForegroundTask.stopService();
+    setState(() => _isStreaming = false);
   }
 
   @override
   void dispose() {
-    _audioRecorder.dispose();
-    _socket?.destroy();
-    _ipController.dispose(); // Clean up the controller
+    _ipController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text("Wireless Mic Broadcaster")),
-      body: Padding(
-        padding: const EdgeInsets.all(32.0),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            // 3. Add the UI Input Field
-            TextField(
-              controller: _ipController,
-              decoration: const InputDecoration(
-                labelText: "PC IP Address",
-                border: OutlineInputBorder(),
-                prefixIcon: Icon(Icons.wifi),
+    return WithForegroundTask(
+      child: Scaffold(
+        appBar: AppBar(title: const Text("Wireless Mic Broadcaster")),
+        body: Padding(
+          padding: const EdgeInsets.all(32.0),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              TextField(
+                controller: _ipController,
+                decoration: const InputDecoration(
+                  labelText: "PC IP Address",
+                  border: OutlineInputBorder(),
+                  prefixIcon: Icon(Icons.wifi),
+                ),
+                keyboardType: TextInputType.number,
+                enabled: !_isStreaming,
               ),
-              keyboardType: TextInputType.number,
-              enabled: !_isStreaming, // Disable editing while streaming
-            ),
-            const SizedBox(height: 40),
-            Icon(
-              _isStreaming ? Icons.mic : Icons.mic_off,
-              size: 100,
-              color: _isStreaming ? Colors.green : Colors.red,
-            ),
-            const SizedBox(height: 30),
-            ElevatedButton(
-              onPressed: _isStreaming ? _stopStreaming : _startStreaming,
-              style: ElevatedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 20),
+              const SizedBox(height: 40),
+              Icon(
+                _isStreaming ? Icons.mic : Icons.mic_off,
+                size: 100,
+                color: _isStreaming ? Colors.green : Colors.red,
               ),
-              child: Text(
-                _isStreaming ? "Stop Streaming" : "Start Streaming",
-                style: const TextStyle(fontSize: 20),
+              const SizedBox(height: 30),
+              ElevatedButton(
+                onPressed: _isStreaming ? _stopStreaming : _startStreaming,
+                style: ElevatedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 20),
+                ),
+                child: Text(
+                  _isStreaming ? "Stop Streaming" : "Start Streaming",
+                  style: const TextStyle(fontSize: 20),
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
